@@ -173,6 +173,10 @@ export class LlmClient {
 					"content-type": "application/json",
 					authorization: `Bearer ${apiKey}`,
 				};
+				if (model.provider === "opencode-go") {
+					headers["x-opencode-session"] = input.taskId ?? input.traceId ?? "ada-bot-main";
+					headers["x-opencode-client"] = "ada-bot";
+				}
 				if (model.provider === "openrouter") {
 					headers["HTTP-Referer"] = "https://github.com/tazzo/ada-bot";
 					headers["X-Title"] = "ada-bot";
