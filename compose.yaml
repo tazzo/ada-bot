@@ -1,0 +1,40 @@
+services:
+  ada-bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ada-bot:latest
+    container_name: ada-bot
+    restart: unless-stopped
+    ports:
+      - "${ADA_BIND_IP:-127.0.0.1}:7820:7820"
+    environment:
+      TZ: "${TZ:-Europe/Rome}"
+      ADA_MODEL_PROVIDER: "${ADA_MODEL_PROVIDER:-opencode-go}"
+      ADA_MODEL_ID: "${ADA_MODEL_ID:-deepseek-v4.1-flash}"
+      AGENTMAIL_INBOX_ID: "${AGENTMAIL_INBOX_ID:-}"
+      ADA_MAIL_OPERATOR: "${ADA_MAIL_OPERATOR:-}"
+    volumes:
+      - ./data:/data
+    secrets:
+      - opencode_api_key
+      # Optional dynamic secrets (uncomment after creating the secret file under ./secrets/):
+      # - exa_api_key
+      # - openrouter_api_key
+      # - agentmail_api_key
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:7820/health >/dev/null || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+secrets:
+  opencode_api_key:
+    file: ./secrets/opencode_api_key
+  # exa_api_key:
+  #   file: ./secrets/exa_api_key
+  # openrouter_api_key:
+  #   file: ./secrets/openrouter_api_key
+  # agentmail_api_key:
+  #   file: ./secrets/agentmail_api_key

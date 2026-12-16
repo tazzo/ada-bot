@@ -1,0 +1,613 @@
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { basename, extname, join } from "node:path";
+import type { ConfigStore } from "./config.ts";
+import type { Store } from "./db.ts";
+import type { LlmClient, LlmMessage, LlmToolDefinition } from "./llm.ts";
+import type { StructuredLogger } from "./logger.ts";
+import type { SecretVault } from "./secrets.ts";
+import type { ExaClient } from "./tools/exa.ts";
+import { listSafeDir, readSafeFile, resolveSafeDataPath, writeSafeFile } from "./tools/files.ts";
+import { runSandboxedShell } from "./tools/shell.ts";
+import type { AttachmentRef, DeliverableRef, WorkItemRecord } from "./types.ts";
+import type { TaskVault } from "./vault.ts";
+
+export interface ActiveWorkerState {
+	workerId: string;
+	taskId: string;
+	scope: string;
+	aborted: boolean;
+	abortController: AbortController;
+	pendingAmendments: string[];
+	startedAt: number;
+}
+
+export interface WorkerCompletionEvent {
+	workItem: WorkItemRecord;
+	workerId: string;
+	summary: string;
+	deliverables: DeliverableRef[];
+	success: boolean;
+	error?: string;
+}
+
+const MIME_BY_EXT: Record<string, string> = {
+	".md": "text/markdown; charset=utf-8",
+	".txt": "text/plain; charset=utf-8",
+	".csv": "text/csv; charset=utf-8",
+	".json": "application/json; charset=utf-8",
+	".html": "text/html; charset=utf-8",
+	".js": "text/javascript; charset=utf-8",
+	".py": "text/x-python; charset=utf-8",
+	".pdf": "application/pdf",
+	".png": "image/png",
+	".svg": "image/svg+xml",
+};
+
+export class WorkerRunner {
+	readonly #dataDir: string;
+	readonly #store: Store;
+	readonly #llm: LlmClient;
+	readonly #secrets: SecretVault;
+	readonly #vault: TaskVault;
+	readonly #exa: ExaClient;
+	readonly #config: ConfigStore;
+	readonly #logger: StructuredLogger;
+	readonly #active = new Map<string, ActiveWorkerState>();
+	readonly #onComplete: (event: WorkerCompletionEvent) => Promise<void>;
+
+	constructor(deps: {
+		dataDir: string;
+		store: Store;
+		llm: LlmClient;
+		secrets: SecretVault;
+		vault: TaskVault;
+		exa: ExaClient;
+		config: ConfigStore;
+		logger: StructuredLogger;
+		onComplete: (event: WorkerCompletionEvent) => Promise<void>;
+	}) {
+		this.#dataDir = deps.dataDir;
+		this.#store = deps.store;
+		this.#llm = deps.llm;
+		this.#secrets = deps.secrets;
+		this.#vault = deps.vault;
+		this.#exa = deps.exa;
+		this.#config = deps.config;
+		this.#logger = deps.logger;
+		this.#onComplete = deps.onComplete;
+	}
+
+	activeWorkers(): ActiveWorkerState[] {
+		return Array.from(this.#active.values());
+	}
+
+	isWorkerAlive(workerId: string | null | undefined): boolean {
+		if (!workerId) return false;
+		const w = this.#active.get(workerId);
+		return w !== undefined && !w.aborted;
+	}
+
+	findActiveByScopeOrTask(taskId?: string, scope?: string): ActiveWorkerState | null {
+		if (taskId) {
+			for (const w of this.#active.values()) {
+				if (w.taskId === taskId && !w.aborted) return w;
+			}
+		}
+		if (scope) {
+			const norm = normalizeScope(scope);
+			for (const w of this.#active.values()) {
+				if (normalizeScope(w.scope) === norm && !w.aborted) return w;
+			}
+		}
+		return null;
+	}
+
+	/** Route a follow-up modification directly to an already-running worker without spawning a duplicate. */
+	routeAmendment(workerId: string, instruction: string, traceId?: string): boolean {
+		const active = this.#active.get(workerId);
+		if (!active || active.aborted) return false;
+		active.pendingAmendments.push(instruction);
+		const item = this.#store.getWorkItem(active.taskId);
+		if (item) {
+			this.#store.updateWorkItem(item.id, {
+				description: `${item.description}\n\n[Follow-up modification]: ${instruction}`,
+			});
+		}
+		this.#logger.info("worker", "worker.routed_amendment", {
+			traceId,
+			taskId: active.taskId,
+			workerId,
+			meta: { scope: active.scope, pendingCount: active.pendingAmendments.length },
+		});
+		return true;
+	}
+
+	/** Simulate or force-stop a worker (used by recovery tests or manual cancellation). */
+	killWorker(workerId: string, reason = "killed"): boolean {
+		const active = this.#active.get(workerId);
+		if (!active) return false;
+		active.aborted = true;
+		active.abortController.abort();
+		this.#active.delete(workerId);
+		this.#store.finishWorker(workerId, "killed", reason);
+		this.#logger.warn("worker", "worker.killed", {
+			taskId: active.taskId,
+			workerId,
+			meta: { reason },
+		});
+		return true;
+	}
+
+	spawn(workItem: WorkItemRecord, options: { attachments?: AttachmentRef[]; traceId?: string; reason?: string } = {}): string {
+		const workerId = `w-${randomUUID().slice(0, 8)}`;
+		const taskDir = join(this.#dataDir, "workspace", "tasks", workItem.id);
+		mkdirSync(taskDir, { recursive: true });
+
+		this.#store.createWorker({ id: workerId, taskId: workItem.id, scope: workItem.scope });
+		this.#store.updateWorkItem(workItem.id, {
+			status: "running",
+			workerId,
+			attempts: workItem.attempts + 1,
+		});
+
+		const state: ActiveWorkerState = {
+			workerId,
+			taskId: workItem.id,
+			scope: workItem.scope,
+			aborted: false,
+			abortController: new AbortController(),
+			pendingAmendments: [],
+			startedAt: Date.now(),
+		};
+		this.#active.set(workerId, state);
+
+		this.#logger.info("worker", "worker.spawned", {
+			traceId: options.traceId,
+			taskId: workItem.id,
+			workerId,
+			channel: workItem.channel,
+			meta: {
+				scope: workItem.scope,
+				title: workItem.title,
+				attempt: workItem.attempts + 1,
+				reason: options.reason ?? "new",
+			},
+		});
+
+		// Launch asynchronously in background so orchestrator returns immediately
+		void this.#runLoop(state, workItem, taskDir, options.attachments ?? [], options.traceId);
+		return workerId;
+	}
+
+	#buildTools(): LlmToolDefinition[] {
+		const tools: LlmToolDefinition[] = [
+			{
+				type: "function",
+				function: {
+					name: "bash",
+					description:
+						"Execute a bash command inside the sandboxed workspace (runs as non-root user 'ada', zero secrets in env). Use for analysis, python3/node scripts, virtualenvs in /data/tools, or inspecting files.",
+					parameters: {
+						type: "object",
+						properties: {
+							command: { type: "string", description: "Bash command to run" },
+							cwd: { type: "string", description: "Optional working directory inside /data" },
+							timeoutMs: { type: "number", description: "Timeout in ms (default 60000)" },
+						},
+						required: ["command"],
+					},
+				},
+			},
+			{
+				type: "function",
+				function: {
+					name: "read_file",
+					description: "Read a text file inside /data (including uploaded files, vault files, or workspace files).",
+					parameters: {
+						type: "object",
+						properties: { path: { type: "string", description: "File path (absolute under /data or relative to task dir)" } },
+						required: ["path"],
+					},
+				},
+			},
+			{
+				type: "function",
+				function: {
+					name: "write_file",
+					description: "Write a file inside /data (for deliverables, scripts, or reports).",
+					parameters: {
+						type: "object",
+						properties: {
+							path: { type: "string", description: "Target path under /data or relative to task dir" },
+							content: { type: "string", description: "Full file contents" },
+						},
+						required: ["path", "content"],
+					},
+				},
+			},
+			{
+				type: "function",
+				function: {
+					name: "list_files",
+					description: "List directory entries inside /data.",
+					parameters: {
+						type: "object",
+						properties: { path: { type: "string", description: "Directory path (default task dir)" } },
+					},
+				},
+			},
+			{
+				type: "function",
+				function: {
+					name: "register_deliverable",
+					description: "Register an output file you created as a downloadable deliverable for this task.",
+					parameters: {
+						type: "object",
+						properties: {
+							path: { type: "string", description: "Path to the created file inside /data" },
+							filename: { type: "string", description: "Optional friendly download filename" },
+						},
+						required: ["path"],
+					},
+				},
+			},
+			{
+				type: "function",
+				function: {
+					name: "update_vault",
+					description:
+						"Write or append a note, project document, or reusable skill inside /data/vault/ (e.g. Tech/Projects/..., Tech/Tools/skills/...). Automatically ensures META.md and runs ./indexer.sh + ./check-links.sh.",
+					parameters: {
+						type: "object",
+						properties: {
+							relPath: { type: "string", description: "Relative path inside /data/vault/ (e.g. Tech/Projects/demo/notes.md)" },
+							content: { type: "string", description: "Markdown content" },
+							append: { type: "boolean", description: "Append instead of overwrite" },
+						},
+						required: ["relPath", "content"],
+					},
+				},
+			},
+			{
+				type: "function",
+				function: {
+					name: "finish_task",
+					description: "Call when the task (and any follow-up modifications) is completely finished.",
+					parameters: {
+						type: "object",
+						properties: {
+							summary: { type: "string", description: "Clear, factual summary of the completed work and results" },
+						},
+						required: ["summary"],
+					},
+				},
+			},
+		];
+
+		if (this.#exa.isConfigured()) {
+			tools.push(
+				{
+					type: "function",
+					function: {
+						name: "exa_search",
+						description: "Search the web using Exa and return titles, URLs, and highlights.",
+						parameters: {
+							type: "object",
+							properties: {
+								query: { type: "string" },
+								numResults: { type: "number" },
+							},
+							required: ["query"],
+						},
+					},
+				},
+				{
+					type: "function",
+					function: {
+						name: "exa_contents",
+						description: "Read page text for URLs returned by exa_search.",
+						parameters: {
+							type: "object",
+							properties: {
+								urls: { type: "array", items: { type: "string" } },
+							},
+							required: ["urls"],
+						},
+					},
+				},
+			);
+		}
+		return tools;
+	}
+
+	async #runLoop(
+		state: ActiveWorkerState,
+		workItem: WorkItemRecord,
+		taskDir: string,
+		attachments: AttachmentRef[],
+		traceId?: string,
+	): Promise<void> {
+		const started = performance.now();
+		const deliverables: DeliverableRef[] = [...workItem.deliverables];
+		const traceLines: string[] = [
+			`# Task Trace: ${workItem.id}`,
+			`- Title: ${workItem.title}`,
+			`- Scope: ${workItem.scope}`,
+			`- Worker: ${state.workerId}`,
+			`- Started: ${new Date().toISOString()}`,
+			"",
+		];
+
+		const vaultContext = this.#vault.readContext();
+		const attachmentNote =
+			attachments.length > 0
+				? `\n\nAttached files available on disk:\n${attachments
+						.map((a) => `- ${a.filename} (${a.mimeType}, ${a.sizeBytes} bytes) at path: ${a.path}`)
+						.join("\n")}`
+				: "";
+
+		const messages: LlmMessage[] = [
+			{
+				role: "system",
+				content: [
+					"You are a focused background worker for ada-bot.",
+					`Your task directory is: ${taskDir}`,
+					`Persistent data root is: ${this.#dataDir} (vault: ${this.#dataDir}/vault, deliverables: ${this.#dataDir}/deliverables, tools/venvs: ${this.#dataDir}/tools).`,
+					"Rules:",
+					"1. Execute the task thoroughly using your tools. Never fabricate command outputs or file contents.",
+					"2. If you create a deliverable file for the user, save it (e.g. in /data/deliverables/ or task dir) and call register_deliverable so the user gets a download link.",
+					"3. Follow ALL operator rules from the Local Task Vault below.",
+					"4. When done, call finish_task with a concise, accurate summary of what you actually produced and verified.",
+					"",
+					"## Local Task Vault Rules & Context",
+					vaultContext,
+				].join("\n"),
+			},
+			{
+				role: "user",
+				content: `Task ID: ${workItem.id}\nTitle: ${workItem.title}\nScope: ${workItem.scope}\n\nInstructions:\n${workItem.description}${attachmentNote}`,
+			},
+		];
+
+		const maxTurns = 16;
+		let finishedSummary: string | null = null;
+
+		try {
+			for (let turn = 1; turn <= maxTurns; turn++) {
+				if (state.aborted) return;
+				this.#store.heartbeatWorker(state.workerId);
+
+				// Drain any follow-up modifications routed to this active worker (one-at-a-time boundary)
+				while (state.pendingAmendments.length > 0) {
+					const amendment = state.pendingAmendments.shift()!;
+					traceLines.push(`- [Amendment routed] ${amendment}`);
+					messages.push({
+						role: "user",
+						content: `FOLLOW-UP MODIFICATION FROM OPERATOR (incorporate this into your current work before finishing):\n${amendment}`,
+					});
+				}
+
+				const res = await this.#llm.chat({
+					messages,
+					tools: this.#buildTools(),
+					traceId,
+					taskId: workItem.id,
+					workerId: state.workerId,
+					channel: workItem.channel,
+				});
+
+				if (state.aborted) return;
+				this.#store.heartbeatWorker(state.workerId);
+
+				if (res.toolCalls.length === 0) {
+					// If an amendment arrived while LLM was thinking, continue loop to incorporate it!
+					if (state.pendingAmendments.length > 0) {
+						messages.push({ role: "assistant", content: res.content });
+						continue;
+					}
+					finishedSummary = res.content.trim() || "Task completed.";
+					traceLines.push(`- [Turn ${turn}] Final response (${finishedSummary.length} chars)`);
+					break;
+				}
+
+				messages.push({
+					role: "assistant",
+					content: res.content || null,
+					tool_calls: res.toolCalls,
+				});
+
+				for (const call of res.toolCalls) {
+					if (state.aborted) return;
+					this.#store.heartbeatWorker(state.workerId);
+					const toolName = call.function.name;
+					let args: Record<string, unknown> = {};
+					try {
+						args = JSON.parse(call.function.arguments || "{}") as Record<string, unknown>;
+					} catch {
+						args = {};
+					}
+
+					let toolOutput = "";
+					try {
+						if (toolName === "bash") {
+							const cmd = String(args.command ?? "");
+							const cwd = args.cwd ? resolveSafeDataPath(this.#dataDir, String(args.cwd), taskDir) : taskDir;
+							const result = await runSandboxedShell({
+								command: cmd,
+								cwd,
+								dataDir: this.#dataDir,
+								secrets: this.#secrets,
+								timeoutMs: typeof args.timeoutMs === "number" ? args.timeoutMs : 60_000,
+							});
+							traceLines.push(`- [bash] exit=${result.exitCode} (${result.durationMs}ms): ${cmd.slice(0, 120)}`);
+							toolOutput = JSON.stringify({
+								exitCode: result.exitCode,
+								timedOut: result.timedOut,
+								stdout: result.stdout,
+								stderr: result.stderr,
+							});
+						} else if (toolName === "read_file") {
+							toolOutput = readSafeFile(this.#dataDir, String(args.path ?? ""), taskDir);
+							traceLines.push(`- [read_file] ${String(args.path ?? "")}`);
+						} else if (toolName === "write_file") {
+							const written = writeSafeFile(this.#dataDir, String(args.path ?? ""), String(args.content ?? ""), taskDir);
+							toolOutput = JSON.stringify({ ok: true, ...written });
+							traceLines.push(`- [write_file] ${written.path} (${written.bytes} bytes)`);
+						} else if (toolName === "list_files") {
+							const entries = listSafeDir(this.#dataDir, String(args.path ?? "."), taskDir);
+							toolOutput = JSON.stringify({ entries });
+						} else if (toolName === "register_deliverable") {
+							const fullPath = resolveSafeDataPath(this.#dataDir, String(args.path ?? ""), taskDir);
+							if (!existsSync(fullPath)) {
+								throw new Error(`Deliverable file does not exist: ${fullPath}`);
+							}
+							const st = statSync(fullPath);
+							const filename = String(args.filename ?? basename(fullPath));
+							const id = `deliv-${randomUUID().slice(0, 8)}`;
+							const ext = extname(filename).toLowerCase();
+							const ref: DeliverableRef = {
+								id,
+								filename,
+								path: fullPath,
+								mimeType: MIME_BY_EXT[ext] ?? "application/octet-stream",
+								sizeBytes: st.size,
+								downloadUrl: `/api/deliverables/${workItem.id}/${id}`,
+								createdAt: new Date().toISOString(),
+							};
+							deliverables.push(ref);
+							this.#store.updateWorkItem(workItem.id, { deliverables });
+							traceLines.push(`- [deliverable] ${filename} -> ${ref.downloadUrl}`);
+							toolOutput = JSON.stringify({ ok: true, deliverable: ref });
+						} else if (toolName === "update_vault") {
+							const resVault = this.#vault.writeDoc(
+								String(args.relPath ?? ""),
+								String(args.content ?? ""),
+								Boolean(args.append),
+							);
+							traceLines.push(`- [update_vault] ${resVault.path} (${resVault.output})`);
+							toolOutput = JSON.stringify({ ok: true, ...resVault });
+						} else if (toolName === "exa_search") {
+							toolOutput = await this.#exa.search(
+								String(args.query ?? ""),
+								typeof args.numResults === "number" ? args.numResults : 5,
+								traceId,
+							);
+							traceLines.push(`- [exa_search] ${String(args.query ?? "")}`);
+						} else if (toolName === "exa_contents") {
+							const urls = Array.isArray(args.urls) ? args.urls.map(String) : [];
+							toolOutput = await this.#exa.contents(urls, traceId);
+							traceLines.push(`- [exa_contents] ${urls.length} urls`);
+						} else if (toolName === "finish_task") {
+							if (state.pendingAmendments.length > 0) {
+								toolOutput = "New follow-up modification arrived; please incorporate it before calling finish_task.";
+							} else {
+								finishedSummary = String(args.summary ?? "Task completed.").trim();
+								toolOutput = JSON.stringify({ ok: true, status: "completed" });
+							}
+						} else {
+							toolOutput = `Unknown tool: ${toolName}`;
+						}
+					} catch (err) {
+						toolOutput = `Tool error (${toolName}): ${this.#secrets.redact(err instanceof Error ? err.message : String(err))}`;
+					}
+
+					messages.push({
+						role: "tool",
+						tool_call_id: call.id,
+						name: toolName,
+						content: this.#secrets.redact(toolOutput),
+					});
+				}
+
+				if (finishedSummary !== null && state.pendingAmendments.length === 0) {
+					break;
+				}
+			}
+
+			if (state.aborted) return;
+
+			const finalSummary = this.#secrets.redact(finishedSummary ?? "Worker reached turn limit and saved partial output.");
+			traceLines.push("", `## Summary`, finalSummary, "", `Finished: ${new Date().toISOString()}`);
+			writeFileSync(join(taskDir, "trace.md"), `${traceLines.join("\n")}\n`, "utf8");
+
+			const completedItem = this.#store.updateWorkItem(workItem.id, {
+				status: "done",
+				deliverables,
+				summary: finalSummary,
+				completedAt: new Date().toISOString(),
+			})!;
+			this.#store.finishWorker(state.workerId, "done");
+			this.#active.delete(state.workerId);
+
+			this.#logger.info("worker", "worker.completed", {
+				traceId,
+				taskId: workItem.id,
+				workerId: state.workerId,
+				channel: workItem.channel,
+				durationMs: Math.round(performance.now() - started),
+				meta: { deliverables: deliverables.length },
+			});
+
+			await this.#onComplete({
+				workItem: completedItem,
+				workerId: state.workerId,
+				summary: finalSummary,
+				deliverables,
+				success: true,
+			});
+		} catch (err) {
+			if (state.aborted) return;
+			const errMsg = this.#secrets.redact(err instanceof Error ? err.message : String(err));
+			this.#store.finishWorker(state.workerId, "failed", errMsg);
+			this.#active.delete(state.workerId);
+
+			const latest = this.#store.getWorkItem(workItem.id);
+			const attempts = latest?.attempts ?? workItem.attempts + 1;
+			if (attempts >= 3) {
+				const failedItem = this.#store.updateWorkItem(workItem.id, {
+					status: "failed",
+					summary: `Failed after ${attempts} attempts: ${errMsg}`,
+					completedAt: new Date().toISOString(),
+				})!;
+				this.#logger.error("worker", "worker.failed_permanent", {
+					traceId,
+					taskId: workItem.id,
+					workerId: state.workerId,
+					durationMs: Math.round(performance.now() - started),
+					meta: { attempts, error: errMsg },
+				});
+				await this.#onComplete({
+					workItem: failedItem,
+					workerId: state.workerId,
+					summary: failedItem.summary ?? errMsg,
+					deliverables,
+					success: false,
+					error: errMsg,
+				});
+			} else {
+				// Leave work row open as 'queued' so the Delivery Bell respawns cleanly
+				this.#store.updateWorkItem(workItem.id, { status: "queued", workerId: null });
+				this.#logger.warn("worker", "worker.failed_retryable", {
+					traceId,
+					taskId: workItem.id,
+					workerId: state.workerId,
+					durationMs: Math.round(performance.now() - started),
+					meta: { attempts, error: errMsg },
+				});
+			}
+		}
+	}
+
+	canSpawnMore(): boolean {
+		return this.#active.size < this.#config.get().maxConcurrentWorkers;
+	}
+}
+
+export function normalizeScope(scope: string): string {
+	return scope
+		.toLowerCase()
+		.trim()
+		.replace(/[^a-z0-9]+/g, "-")
+		.replace(/^-+|-+$/g, "");
+}

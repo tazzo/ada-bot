@@ -1,0 +1,19 @@
+{
+  "name": "ada-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Lightweight, self-hostable Muse-like personal agent with durable delivery, hot-modifiable UI, and zero-leak Docker secrets.",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "check": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

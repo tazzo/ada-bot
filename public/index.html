@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ada-bot</title>
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <div>
+          <div class="brand-title">ada-bot</div>
+          <div class="brand-sub" id="status-pill">connecting...</div>
+        </div>
+      </div>
+
+      <nav class="nav-section">
+        <div class="nav-label">Core</div>
+        <button class="nav-item active" data-view="chat"><span>💬</span> Chat</button>
+        <button class="nav-item" data-view="work"><span>⚡</span> Work &amp; Deliverables</button>
+        <button class="nav-item" data-view="settings"><span>⚙</span> Model &amp; Secrets</button>
+      </nav>
+
+      <nav class="nav-section">
+        <div class="nav-label">Spaces</div>
+        <div id="spaces-nav" class="spaces-nav">
+          <div class="nav-empty">Ask Ada to create a Space</div>
+        </div>
+      </nav>
+    </aside>
+
+    <main class="main">
+      <!-- Chat View -->
+      <section id="view-chat" class="view active">
+        <div id="chat-stream" class="chat-stream"></div>
+        <form id="chat-form" class="composer">
+          <div id="pending-files" class="pending-files"></div>
+          <div class="composer-row">
+            <label class="upload-btn" title="Attach file">
+              📎
+              <input id="file-input" type="file" hidden />
+            </label>
+            <textarea id="chat-input" rows="2" placeholder="Ask Ada anything, attach a file, or ask to create a new Space..."></textarea>
+            <button type="submit" id="send-btn" class="send-btn">Send</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Work View -->
+      <section id="view-work" class="view">
+        <header class="view-header">
+          <h2>Work Ledger &amp; Deliverables</h2>
+          <button id="refresh-work" class="btn-secondary">Refresh</button>
+        </header>
+        <div id="work-list" class="card-grid"></div>
+      </section>
+
+      <!-- Settings View -->
+      <section id="view-settings" class="view">
+        <header class="view-header">
+          <h2>Model &amp; Runtime Integrations</h2>
+        </header>
+        <div class="settings-card">
+          <h3>Active Model (Orchestrator + Workers)</h3>
+          <div class="form-row">
+            <select id="model-select"></select>
+            <button id="save-model-btn" class="send-btn">Save Model</button>
+          </div>
+          <div id="model-feedback" class="hint"></div>
+        </div>
+        <div class="settings-card">
+          <h3>Docker Secrets &amp; Integrations</h3>
+          <div id="secrets-list" class="secrets-list"></div>
+        </div>
+      </section>
+
+      <!-- Dynamic Hot Space View -->
+      <section id="view-space" class="view">
+        <div id="space-container" class="space-container"></div>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

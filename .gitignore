@@ -1,0 +1,10 @@
+node_modules/
+data/
+secrets/
+.env
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.log
+*.ndjson
+dist/
