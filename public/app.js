@@ -6,7 +6,11 @@ const state = {
 };
 
 const el = {
+	sidebar: document.getElementById("sidebar"),
+	sidebarBackdrop: document.getElementById("sidebar-backdrop"),
+	menuToggle: document.getElementById("menu-toggle"),
 	statusPill: document.getElementById("status-pill"),
+	mobileStatusPill: document.getElementById("mobile-status-pill"),
 	spacesNav: document.getElementById("spaces-nav"),
 	chatStream: document.getElementById("chat-stream"),
 	chatForm: document.getElementById("chat-form"),
@@ -22,7 +26,23 @@ const el = {
 	spaceContainer: document.getElementById("space-container"),
 };
 
+function setDrawerOpen(open) {
+	el.sidebar?.classList.toggle("open", open);
+	el.sidebarBackdrop?.classList.toggle("open", open);
+	el.menuToggle?.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+el.menuToggle?.addEventListener("click", () => {
+	const isOpen = el.sidebar?.classList.contains("open");
+	setDrawerOpen(!isOpen);
+});
+el.sidebarBackdrop?.addEventListener("click", () => setDrawerOpen(false));
+document.addEventListener("keydown", (e) => {
+	if (e.key === "Escape") setDrawerOpen(false);
+});
+
 function switchView(viewName, spaceSlug = null) {
+	setDrawerOpen(false);
 	state.activeView = viewName;
 	state.activeSpaceSlug = spaceSlug;
 	document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
@@ -53,9 +73,12 @@ async function loadHealth() {
 	try {
 		const res = await fetch("/health");
 		const data = await res.json();
-		el.statusPill.textContent = `${data.model.modelId} · up ${data.uptimeSeconds}s`;
+		const label = `${data.model.modelId} · up ${data.uptimeSeconds}s`;
+		el.statusPill.textContent = label;
+		if (el.mobileStatusPill) el.mobileStatusPill.textContent = label;
 	} catch {
 		el.statusPill.textContent = "offline";
+		if (el.mobileStatusPill) el.mobileStatusPill.textContent = "offline";
 	}
 }
 
