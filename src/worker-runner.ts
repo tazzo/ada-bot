@@ -443,7 +443,7 @@ export class WorkerRunner {
 					"Rules:",
 					"1. Execute the task thoroughly using your tools. Never fabricate command outputs or file contents.",
 					"2. If you create a deliverable file for the user, save it (e.g. in /data/deliverables/ or task dir) and call register_deliverable so the user gets a download link.",
-					"3. If an image is attached, it is ALREADY visible to you directly in the user message (and you also have `inspect_image` for any image path on disk). Do NOT use bash/python to guess image contents.",
+					"3. If an image is attached, it is ALREADY visible to you directly in the user message (and you also have `inspect_image` for any image path on disk). Do NOT use bash/python to resize or inspect images unless explicitly asked; answer directly after at most ONE visual check and call `finish_task` immediately.",
 					"4. Follow ALL operator rules from the Local Task Vault below.",
 					"5. When done, call finish_task with a concise, accurate summary of what you actually produced and verified.",
 					"",
@@ -551,7 +551,7 @@ export class WorkerRunner {
 										: ext === ".gif"
 											? "image/gif"
 											: "image/jpeg";
-							const question = String(args.question ?? "Describe accurately what this image shows.");
+							const question = `${String(args.question ?? "Describe accurately what this image shows.")}\nAnswer concisely in 3-5 sentences.`;
 							const visionRes = await this.#llm.chat({
 								messages: [
 									{

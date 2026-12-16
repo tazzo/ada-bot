@@ -97,6 +97,20 @@ const bell = new DeliveryBell({
 	},
 });
 
+// Ensure default daily vault memory maintenance timer exists
+if (!store.listTimers().some((t) => t.name === "vault-memory-sync")) {
+	store.createTimer({
+		id: "tmr-vault-memory-sync",
+		name: "vault-memory-sync",
+		kind: "daily",
+		schedule: "24h",
+		prompt:
+			"Daily memory maintenance: delegate a worker to review recent completed tasks and conversations, update /data/vault/Tech/Memory/STATE.md, OPEN.md, and today's daily log under Tech/Memory/logs/, and run ./indexer.sh and ./check-links.sh inside /data/vault/.",
+		channel: "web",
+		nextRunAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+	});
+}
+
 const server = createHttpServer({
 	dataDir: DATA_DIR,
 	startedAt,
