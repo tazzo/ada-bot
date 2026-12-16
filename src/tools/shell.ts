@@ -32,16 +32,41 @@ export async function runSandboxedShell(input: {
 		const child = spawn("bash", ["-lc", input.command], {
 			cwd: input.cwd,
 			env,
+			detached: true,
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 
 		let stdout = "";
 		let stderr = "";
 		let timedOut = false;
+		let settled = false;
+
+		const finish = (code: number | null) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			resolve({
+				exitCode: code,
+				stdout: input.secrets.redact(stdout.slice(0, MAX_OUTPUT_CHARS)),
+				stderr: input.secrets.redact(stderr.slice(0, MAX_OUTPUT_CHARS)),
+				timedOut,
+				durationMs: Math.round(performance.now() - started),
+			});
+		};
 
 		const timer = setTimeout(() => {
 			timedOut = true;
-			child.kill("SIGKILL");
+			try {
+				if (child.pid) process.kill(-child.pid, "SIGKILL");
+				else child.kill("SIGKILL");
+			} catch {
+				try {
+					child.kill("SIGKILL");
+				} catch {
+					// already exited
+				}
+			}
+			setTimeout(() => finish(124), 500).unref();
 		}, timeoutMs);
 
 		child.stdout.on("data", (chunk: Buffer) => {
@@ -56,26 +81,10 @@ export async function runSandboxedShell(input: {
 			}
 		});
 
-		child.on("close", (code) => {
-			clearTimeout(timer);
-			resolve({
-				exitCode: code,
-				stdout: input.secrets.redact(stdout.slice(0, MAX_OUTPUT_CHARS)),
-				stderr: input.secrets.redact(stderr.slice(0, MAX_OUTPUT_CHARS)),
-				timedOut,
-				durationMs: Math.round(performance.now() - started),
-			});
-		});
-
+		child.on("close", (code) => finish(code));
 		child.on("error", (err) => {
-			clearTimeout(timer);
-			resolve({
-				exitCode: 1,
-				stdout: "",
-				stderr: input.secrets.redact(err.message),
-				timedOut,
-				durationMs: Math.round(performance.now() - started),
-			});
+			stderr += err.message;
+			finish(1);
 		});
 	});
 }
