@@ -12,7 +12,6 @@ import type {
 	ChatMessageRecord,
 	ProviderName,
 	TimerKind,
-	UiSpaceBlock,
 } from "./types.ts";
 import type { UiStore } from "./ui-store.ts";
 import type { TaskVault } from "./vault.ts";
@@ -148,19 +147,23 @@ export class Orchestrator {
 	}
 
 	#buildTools(): LlmToolDefinition[] {
-		const tools: LlmToolDefinition[] = [
+		// STRICT SECRETARY ARCHITECTURE:
+		// Ada NEVER executes work directly (no bash, no file read/write, no web search, no UI/vault edits, no email sends).
+		// She ONLY plans, delegates/routes to background workers, queries engine status, checks secret availability,
+		// schedules timers, and switches active model — staying 100% free to reply immediately on every channel.
+		return [
 			{
 				type: "function",
 				function: {
 					name: "spawn_or_route_worker",
 					description:
-						"Delegate heavy work (shell commands, file analysis, scripts, package installs, reports, deliverables, vault project notes) to a background worker. IMPORTANT: If the user is asking for a modification or follow-up on an ALREADY ACTIVE task/scope, pass its existing taskId or matching scope so the modification is routed to the active worker instead of spawning a duplicate.",
+						"Delegate ANY operational task (shell commands, file analysis, vault rule/note updates, UI Space/menu changes, web search, email sending, package installs, deliverables) to a background worker. IMPORTANT: If the user is asking for a modification or follow-up on an ALREADY ACTIVE task/scope, pass its existing taskId or matching scope so it routes to the SAME running worker instead of spawning a duplicate.",
 					parameters: {
 						type: "object",
 						properties: {
 							title: { type: "string", description: "Short task title" },
-							scope: { type: "string", description: "Stable kebab-case scope key (e.g. 'sales-report', 'env-audit')" },
-							instructions: { type: "string", description: "Clear, self-contained instructions for the worker" },
+							scope: { type: "string", description: "Stable kebab-case scope key (e.g. 'sales-report', 'ui-menu', 'vault-rules')" },
+							instructions: { type: "string", description: "Clear, self-contained plan and instructions for the worker" },
 							taskId: { type: "string", description: "Existing active taskId if this is a follow-up modification" },
 						},
 						required: ["title", "scope", "instructions"],
@@ -170,52 +173,25 @@ export class Orchestrator {
 			{
 				type: "function",
 				function: {
+					name: "message_worker",
+					description:
+						"Send a follow-up question, status check, or steering instruction to an already-running worker without blocking.",
+					parameters: {
+						type: "object",
+						properties: {
+							workerId: { type: "string", description: "Active workerId" },
+							message: { type: "string", description: "Message or instruction to deliver to the worker" },
+						},
+						required: ["workerId", "message"],
+					},
+				},
+			},
+			{
+				type: "function",
+				function: {
 					name: "list_work",
-					description: "List active and recent work items and running workers.",
+					description: "Inspect engine state: open/recent work items, active workers, sidebar Spaces, and vault stats.",
 					parameters: { type: "object", properties: {} },
-				},
-			},
-			{
-				type: "function",
-				function: {
-					name: "update_vault_rule",
-					description:
-						"Save an operator rule or preference into /data/vault/ (e.g. Tech/Rules/operator-rules.md or AGENTS.md) and immediately run ./indexer.sh and ./check-links.sh.",
-					parameters: {
-						type: "object",
-						properties: {
-							relPath: { type: "string", description: "Vault path, default 'Tech/Rules/operator-rules.md'" },
-							content: { type: "string", description: "Markdown rule content" },
-							append: { type: "boolean", description: "Append to existing file (default true)" },
-						},
-						required: ["content"],
-					},
-				},
-			},
-			{
-				type: "function",
-				function: {
-					name: "manage_ui_space",
-					description:
-						"Hot-create, update, or delete a custom sidebar Space or dashboard widget inside /data/ui/ with zero server restart.",
-					parameters: {
-						type: "object",
-						properties: {
-							action: { type: "string", enum: ["upsert", "delete", "list"] },
-							slug: { type: "string", description: "URL-safe space slug (e.g. 'vault-stats')" },
-							title: { type: "string", description: "Sidebar label & page title" },
-							subtitle: { type: "string" },
-							icon: { type: "string", description: "Short emoji or symbol" },
-							blocks: {
-								type: "array",
-								description: "UI blocks: { type: 'markdown'|'stats'|'table'|'links'|'widget', title, content, items, columns, rows, links, widgetModule, props }",
-								items: { type: "object" },
-							},
-							widgetFilename: { type: "string", description: "Optional ESM module filename (e.g. 'vault-widget.js')" },
-							widgetCode: { type: "string", description: "Optional native browser ESM module exporting default function render(container, ctx)" },
-						},
-						required: ["action"],
-					},
 				},
 			},
 			{
@@ -265,59 +241,6 @@ export class Orchestrator {
 				},
 			},
 		];
-
-		if (this.#exa.isConfigured()) {
-			tools.push(
-				{
-					type: "function",
-					function: {
-						name: "exa_search",
-						description: "Search the live web using Exa (available because exa_api_key secret is mounted).",
-						parameters: {
-							type: "object",
-							properties: {
-								query: { type: "string" },
-								numResults: { type: "number" },
-							},
-							required: ["query"],
-						},
-					},
-				},
-				{
-					type: "function",
-					function: {
-						name: "exa_contents",
-						description: "Read full web page contents for URLs found by exa_search.",
-						parameters: {
-							type: "object",
-							properties: { urls: { type: "array", items: { type: "string" } } },
-							required: ["urls"],
-						},
-					},
-				},
-			);
-		}
-
-		if (this.#mail.isConfigured()) {
-			tools.push({
-				type: "function",
-				function: {
-					name: "send_email",
-					description: "Send an email via AgentMail (ada-bot@agentmail.to) to the operator or specified address.",
-					parameters: {
-						type: "object",
-						properties: {
-							to: { type: "string", description: "Optional recipient (defaults to configured operator email)" },
-							subject: { type: "string" },
-							text: { type: "string" },
-						},
-						required: ["subject", "text"],
-					},
-				},
-			});
-		}
-
-		return tools;
 	}
 
 	async #processMessage(input: IncomingMessage): Promise<OrchestratorReply> {
@@ -376,16 +299,16 @@ export class Orchestrator {
 			{
 				role: "system",
 				content: [
-					"You are Ada (`ada-bot`), an always-free personal orchestrator agent.",
-					"Your job: reply quickly and clearly in chat, keep yourself free by delegating heavy/file/shell/deliverable work to background workers via `spawn_or_route_worker`, manage UI Spaces via `manage_ui_space`, persist operator rules in `/data/vault/` via `update_vault_rule`, manage timers via `manage_timer`, and use `check_secrets` / `exa_search` / `send_email` when relevant.",
+					"You are Ada (`ada-bot`), the operator's always-free personal secretary and orchestrator.",
+					"Your role: reply immediately and clearly in chat, plan work, delegate ALL execution to background workers via `spawn_or_route_worker`, communicate with active workers via `message_worker`, and monitor engine state via `list_work` / `check_secrets`.",
+					"You have NO execution tools (no bash, no file read/write, no direct web search, no direct UI or vault edits, no direct email sends). You NEVER get stuck doing work yourself — you ALWAYS stay free to talk to the operator, mail, or supervisor.",
 					"",
 					"CRITICAL RULES:",
 					"1. Never leak or invent secrets. `check_secrets` only reports availability by name.",
-					"2. Whenever the user asks for shell execution, security checks, file analysis, package installation, deliverables, or multi-step work, call `spawn_or_route_worker` immediately.",
-					"3. ANTI-DUPLICATION ROUTING: Check the Active Work Items list below! If the user is sending a follow-up modification/addition to an already-active task, call `spawn_or_route_worker` with that existing `taskId` and `scope` so it routes to the SAME running worker.",
-					"4. If the user teaches you a rule or preference, call `update_vault_rule` immediately so it is persisted and indexed in `/data/vault/`.",
-					"5. If the user asks to create or modify a UI Space/dashboard/widget, call `manage_ui_space` directly (no server restart needed).",
-					"6. Reply in the same language as the user's message.",
+					"2. Whenever the user asks for ANY operational action — shell commands, file analysis, saving a vault rule/note, creating/removing a UI Space/menu item, searching the web with Exa, sending an email, installing packages, or creating deliverables — call `spawn_or_route_worker` immediately with a crisp plan and return right away.",
+					"3. ANTI-DUPLICATION ROUTING: Check the Open Work Items list below! If the user is sending a follow-up modification/addition to an already-active task, call `spawn_or_route_worker` with that existing `taskId` and `scope` (or `message_worker`) so it routes to the SAME running worker.",
+					"4. For quick UI changes (adding/removing a sidebar Space), tell the worker to use `manage_ui_space` directly and call `finish_task` right away so it completes in a few seconds.",
+					"5. Reply in the same language as the user's message.",
 					"",
 					`Active model: ${cfg.model.provider}/${cfg.model.modelId}`,
 					`Secret availability: ${secretInv.map((s) => `${s.name}=${s.available ? "yes" : "no"}`).join(", ")}`,
@@ -480,6 +403,15 @@ export class Orchestrator {
 									scope,
 								});
 							}
+						} else if (name === "message_worker") {
+							const wId = String(args.workerId ?? "");
+							const msg = String(args.message ?? "");
+							const ok = this.#workers.routeAmendment(wId, msg, traceId);
+							if (ok) {
+								activeWorkerId = wId;
+								routedToExistingWorker = true;
+							}
+							resultText = JSON.stringify({ ok, workerId: wId });
 						} else if (name === "list_work") {
 							resultText = JSON.stringify({
 								open: this.#store.listOpenWorkItems(),
@@ -489,32 +421,9 @@ export class Orchestrator {
 									taskId: w.taskId,
 									scope: w.scope,
 								})),
+								sidebarSpaces: this.#ui.getSidebar().spaces,
+								vault: this.#vault.stats(),
 							});
-						} else if (name === "update_vault_rule") {
-							const relPath = String(args.relPath ?? "Tech/Rules/operator-rules.md");
-							const content = String(args.content ?? "");
-							const append = args.append === undefined ? true : Boolean(args.append);
-							const resVault = this.#vault.writeDoc(relPath, content, append);
-							resultText = JSON.stringify({ ok: true, ...resVault });
-						} else if (name === "manage_ui_space") {
-							const action = String(args.action ?? "list");
-							if (action === "list") {
-								resultText = JSON.stringify(this.#ui.getSidebar());
-							} else if (action === "delete") {
-								const ok = this.#ui.deleteSpace(String(args.slug ?? ""));
-								resultText = JSON.stringify({ ok });
-							} else {
-								const space = this.#ui.upsertSpace({
-									slug: String(args.slug ?? "custom-space"),
-									title: String(args.title ?? "Custom Space"),
-									subtitle: args.subtitle ? String(args.subtitle) : undefined,
-									icon: args.icon ? String(args.icon) : "◆",
-									blocks: Array.isArray(args.blocks) ? (args.blocks as UiSpaceBlock[]) : [],
-									widgetFilename: args.widgetFilename ? String(args.widgetFilename) : undefined,
-									widgetCode: args.widgetCode ? String(args.widgetCode) : undefined,
-								});
-								resultText = JSON.stringify({ ok: true, space });
-							}
 						} else if (name === "manage_timer") {
 							const action = String(args.action ?? "list");
 							if (action === "list") {
@@ -574,23 +483,6 @@ export class Orchestrator {
 								meta: { provider, modelId },
 							});
 							resultText = JSON.stringify({ ok: true, model: updated.model, knownModels: KNOWN_MODELS });
-						} else if (name === "exa_search") {
-							resultText = await this.#exa.search(
-								String(args.query ?? ""),
-								typeof args.numResults === "number" ? args.numResults : 5,
-								traceId,
-							);
-						} else if (name === "exa_contents") {
-							const urls = Array.isArray(args.urls) ? args.urls.map(String) : [];
-							resultText = await this.#exa.contents(urls, traceId);
-						} else if (name === "send_email") {
-							const sent = await this.#mail.send({
-								to: args.to ? String(args.to) : undefined,
-								subject: String(args.subject ?? "Message from ada-bot"),
-								text: String(args.text ?? ""),
-								traceId,
-							});
-							resultText = JSON.stringify({ ok: true, ...sent });
 						} else {
 							resultText = `Unknown tool: ${name}`;
 						}

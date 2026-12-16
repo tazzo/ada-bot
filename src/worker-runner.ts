@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
+import type { MailChannel } from "./channels/mail.ts";
 import type { ConfigStore } from "./config.ts";
 import type { Store } from "./db.ts";
 import type { LlmClient, LlmMessage, LlmToolDefinition } from "./llm.ts";
@@ -9,7 +10,8 @@ import type { SecretVault } from "./secrets.ts";
 import type { ExaClient } from "./tools/exa.ts";
 import { listSafeDir, readSafeFile, resolveSafeDataPath, writeSafeFile } from "./tools/files.ts";
 import { runSandboxedShell } from "./tools/shell.ts";
-import type { AttachmentRef, DeliverableRef, WorkItemRecord } from "./types.ts";
+import type { AttachmentRef, DeliverableRef, UiSpaceBlock, WorkItemRecord } from "./types.ts";
+import type { UiStore } from "./ui-store.ts";
 import type { TaskVault } from "./vault.ts";
 
 export interface ActiveWorkerState {
@@ -50,7 +52,9 @@ export class WorkerRunner {
 	readonly #llm: LlmClient;
 	readonly #secrets: SecretVault;
 	readonly #vault: TaskVault;
+	readonly #ui: UiStore;
 	readonly #exa: ExaClient;
+	readonly #mail: MailChannel;
 	readonly #config: ConfigStore;
 	readonly #logger: StructuredLogger;
 	readonly #active = new Map<string, ActiveWorkerState>();
@@ -62,7 +66,9 @@ export class WorkerRunner {
 		llm: LlmClient;
 		secrets: SecretVault;
 		vault: TaskVault;
+		ui: UiStore;
 		exa: ExaClient;
+		mail: MailChannel;
 		config: ConfigStore;
 		logger: StructuredLogger;
 		onComplete: (event: WorkerCompletionEvent) => Promise<void>;
@@ -72,7 +78,9 @@ export class WorkerRunner {
 		this.#llm = deps.llm;
 		this.#secrets = deps.secrets;
 		this.#vault = deps.vault;
+		this.#ui = deps.ui;
 		this.#exa = deps.exa;
+		this.#mail = deps.mail;
 		this.#config = deps.config;
 		this.#logger = deps.logger;
 		this.#onComplete = deps.onComplete;
@@ -272,6 +280,32 @@ export class WorkerRunner {
 			{
 				type: "function",
 				function: {
+					name: "manage_ui_space",
+					description:
+						"Hot-create, update, or delete a custom sidebar Space or ESM widget inside /data/ui/ with zero server restart.",
+					parameters: {
+						type: "object",
+						properties: {
+							action: { type: "string", enum: ["upsert", "delete", "list"] },
+							slug: { type: "string", description: "URL-safe space slug (e.g. 'vault-dashboard')" },
+							title: { type: "string", description: "Sidebar label & page title" },
+							subtitle: { type: "string" },
+							icon: { type: "string", description: "Short emoji or symbol" },
+							blocks: {
+								type: "array",
+								description: "UI blocks: { type: 'markdown'|'stats'|'table'|'links'|'widget', title, content, items, columns, rows, links, widgetModule, props }",
+								items: { type: "object" },
+							},
+							widgetFilename: { type: "string", description: "Optional ESM module filename (e.g. 'vault-live.js')" },
+							widgetCode: { type: "string", description: "Optional native browser ESM module exporting default function render(container, ctx)" },
+						},
+						required: ["action"],
+					},
+				},
+			},
+			{
+				type: "function",
+				function: {
 					name: "finish_task",
 					description: "Call when the task (and any follow-up modifications) is completely finished.",
 					parameters: {
@@ -317,6 +351,24 @@ export class WorkerRunner {
 					},
 				},
 			);
+		}
+		if (this.#mail.isConfigured()) {
+			tools.push({
+				type: "function",
+				function: {
+					name: "send_email",
+					description: "Send an email via AgentMail (ada-bot@agentmail.to) to the operator or specified address.",
+					parameters: {
+						type: "object",
+						properties: {
+							to: { type: "string", description: "Optional recipient (defaults to configured operator email)" },
+							subject: { type: "string" },
+							text: { type: "string" },
+						},
+						required: ["subject", "text"],
+					},
+				},
+			});
 		}
 		return tools;
 	}
@@ -370,7 +422,7 @@ export class WorkerRunner {
 			},
 		];
 
-		const maxTurns = 16;
+		const maxTurns = 24;
 		let finishedSummary: string | null = null;
 
 		try {
@@ -487,6 +539,36 @@ export class WorkerRunner {
 							);
 							traceLines.push(`- [update_vault] ${resVault.path} (${resVault.output})`);
 							toolOutput = JSON.stringify({ ok: true, ...resVault });
+						} else if (toolName === "manage_ui_space") {
+							const action = String(args.action ?? "list");
+							if (action === "list") {
+								toolOutput = JSON.stringify(this.#ui.getSidebar());
+							} else if (action === "delete") {
+								const ok = this.#ui.deleteSpace(String(args.slug ?? ""));
+								traceLines.push(`- [manage_ui_space] delete ${String(args.slug ?? "")} ok=${ok}`);
+								toolOutput = JSON.stringify({ ok });
+							} else {
+								const space = this.#ui.upsertSpace({
+									slug: String(args.slug ?? "custom-space"),
+									title: String(args.title ?? "Custom Space"),
+									subtitle: args.subtitle ? String(args.subtitle) : undefined,
+									icon: args.icon ? String(args.icon) : "◆",
+									blocks: Array.isArray(args.blocks) ? (args.blocks as UiSpaceBlock[]) : [],
+									widgetFilename: args.widgetFilename ? String(args.widgetFilename) : undefined,
+									widgetCode: args.widgetCode ? String(args.widgetCode) : undefined,
+								});
+								traceLines.push(`- [manage_ui_space] upsert ${space.slug}`);
+								toolOutput = JSON.stringify({ ok: true, space });
+							}
+						} else if (toolName === "send_email") {
+							const sent = await this.#mail.send({
+								to: args.to ? String(args.to) : undefined,
+								subject: String(args.subject ?? "Message from ada-bot"),
+								text: String(args.text ?? ""),
+								traceId,
+							});
+							traceLines.push(`- [send_email] to=${sent.to} id=${sent.messageId}`);
+							toolOutput = JSON.stringify({ ok: true, ...sent });
 						} else if (toolName === "exa_search") {
 							toolOutput = await this.#exa.search(
 								String(args.query ?? ""),

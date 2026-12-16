@@ -37,6 +37,7 @@ if (typeof process.getuid === "function" && process.getuid() === 0) {
 			// Ignore if filesystem does not support chown
 		}
 	}
+	if (typeof process.setgroups === "function") process.setgroups([ADA_GID]);
 	if (typeof process.setgid === "function") process.setgid(ADA_GID);
 	if (typeof process.setuid === "function") process.setuid(ADA_UID);
 	process.env.HOME = join(DATA_DIR, "home");
@@ -71,7 +72,9 @@ const workers = new WorkerRunner({
 	llm,
 	secrets,
 	vault,
+	ui,
 	exa,
+	mail,
 	config,
 	logger,
 	onComplete: async (event) => {
