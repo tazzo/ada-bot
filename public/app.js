@@ -241,6 +241,20 @@ function renderPendingFiles() {
 	}
 }
 
+el.chatInput.addEventListener("keydown", (e) => {
+	if (e.key !== "Enter" || e.isComposing) return;
+	if (e.shiftKey) return; // Native newline on Shift+Enter
+	if (e.altKey) {
+		e.preventDefault();
+		const start = el.chatInput.selectionStart ?? el.chatInput.value.length;
+		const end = el.chatInput.selectionEnd ?? el.chatInput.value.length;
+		el.chatInput.setRangeText("\n", start, end, "end");
+		return;
+	}
+	e.preventDefault();
+	el.chatForm.requestSubmit();
+});
+
 el.chatForm.addEventListener("submit", async (e) => {
 	e.preventDefault();
 	const text = el.chatInput.value.trim();
