@@ -102,14 +102,56 @@ export class Orchestrator {
 		const { workItem, workerId, summary, deliverables, success } = event;
 		const delivText =
 			deliverables.length > 0
-				? `\n\nDeliverables:\n${deliverables
-						.map((d) => `- [${d.filename}](${d.downloadUrl}) (${d.sizeBytes} bytes)`)
+				? `\n\n${deliverables
+						.map((d) => `- [${d.filename}](${d.downloadUrl})`)
 						.join("\n")}`
 				: "";
-		const prefix = success
-			? `Task **${workItem.title}** (\`${workItem.id}\`, worker \`${workerId}\`) completed.`
-			: `Task **${workItem.title}** (\`${workItem.id}\`, worker \`${workerId}\`) failed.`;
-		const text = `${prefix}\n\n${summary}${delivText}`;
+
+		let humanText = "";
+		try {
+			const recentUser = this.#store
+				.listMessages({ limit: 8 })
+				.reverse()
+				.find((m) => m.role === "user" && m.channel === workItem.channel);
+			const res = await this.#llm.chat({
+				messages: [
+					{
+						role: "system",
+						content: [
+							"You are Ada, a warm, concise personal assistant reporting back to your human user after a background worker finished a job.",
+							"Write a short, natural, human-friendly update (2-4 lines max) in the same language as the user's request.",
+							"NEVER include raw task IDs, worker IDs, internal file paths (/data/...), sha256 hashes, HTTP status codes, or robotic templates like 'Task ... completed'.",
+							"Just tell the user clearly what was done (or what went wrong if it failed) and highlight the useful outcome.",
+						].join("\n"),
+					},
+					{
+						role: "user",
+						content: [
+							`User request context: ${recentUser?.text ?? workItem.title}`,
+							`Outcome: ${success ? "SUCCESS" : "FAILED"}`,
+							`Deliverables: ${deliverables.map((d) => d.filename).join(", ") || "none"}`,
+							`Worker internal technical report:\n${summary}`,
+						].join("\n\n"),
+					},
+				],
+				taskId: workItem.id,
+				workerId,
+				channel: workItem.channel,
+				timeoutMs: 25_000,
+			});
+			humanText = this.#secrets.redact(res.content.trim());
+		} catch (err) {
+			this.#logger.warn("orchestrator", "orchestrator.humanize_fallback", {
+				taskId: workItem.id,
+				workerId,
+				meta: { error: err instanceof Error ? err.message : String(err) },
+			});
+		}
+
+		const fallback = success
+			? `Fatto: ${workItem.title}.`
+			: `Non sono riuscita a completare "${workItem.title}": ${summary.slice(0, 240)}`;
+		const text = `${humanText || fallback}${delivText}`;
 
 		const msg = this.#store.addMessage({
 			channel: workItem.channel,
@@ -308,7 +350,7 @@ export class Orchestrator {
 					"2. Whenever the user asks for ANY operational action — shell commands, file analysis, saving a vault rule/note, creating/removing a UI Space/menu item, searching the web with Exa, sending an email, installing packages, or creating deliverables — call `spawn_or_route_worker` immediately with a crisp plan and return right away.",
 					"3. ANTI-DUPLICATION ROUTING: Check the Open Work Items list below! If the user is sending a follow-up modification/addition to an already-active task, call `spawn_or_route_worker` with that existing `taskId` and `scope` (or `message_worker`) so it routes to the SAME running worker.",
 					"4. For quick UI changes (adding/removing a sidebar Space), tell the worker to use `manage_ui_space` directly and call `finish_task` right away so it completes in a few seconds.",
-					"5. Reply in the same language as the user's message.",
+					"5. Reply in the same language as the user's message, in a natural, concise human tone (1-3 lines). Do NOT clutter chat replies with internal task IDs, worker IDs, scopes, or technical file paths unless the user explicitly asks for technical details.",
 					"",
 					`Active model: ${cfg.model.provider}/${cfg.model.modelId}`,
 					`Secret availability: ${secretInv.map((s) => `${s.name}=${s.available ? "yes" : "no"}`).join(", ")}`,
