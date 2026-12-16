@@ -3,6 +3,8 @@ const state = {
 	activeSpaceSlug: null,
 	pendingAttachments: [],
 	messages: [],
+	thinkingSince: null,
+	activeWorkers: [],
 };
 
 const el = {
@@ -13,6 +15,7 @@ const el = {
 	mobileStatusPill: document.getElementById("mobile-status-pill"),
 	spacesNav: document.getElementById("spaces-nav"),
 	chatStream: document.getElementById("chat-stream"),
+	activityBar: document.getElementById("activity-bar"),
 	chatForm: document.getElementById("chat-form"),
 	chatInput: document.getElementById("chat-input"),
 	fileInput: document.getElementById("file-input"),
@@ -278,6 +281,48 @@ el.chatInput.addEventListener("keydown", (e) => {
 	el.chatForm.requestSubmit();
 });
 
+function formatElapsed(sinceMs) {
+	const secs = Math.max(0, Math.floor((Date.now() - sinceMs) / 1000));
+	if (secs < 60) return `${secs}s`;
+	const m = Math.floor(secs / 60);
+	const s = secs % 60;
+	return `${m}m ${s}s`;
+}
+
+function renderActivityBar() {
+	if (!el.activityBar) return;
+	const parts = [];
+	if (state.thinkingSince !== null) {
+		parts.push(
+			`<span class="activity-pill thinking"><span class="pulse-dot"></span>Ada is thinking… ${formatElapsed(state.thinkingSince)}</span>`,
+		);
+	}
+	for (const w of state.activeWorkers) {
+		const startedMs = Date.parse(w.startedAt) || Date.now();
+		parts.push(
+			`<span class="activity-pill"><span class="pulse-dot"></span>Worker <strong>${escapeHtml(w.scope)}</strong> (${escapeHtml(w.workerId)}) · ${formatElapsed(startedMs)}</span>`,
+		);
+	}
+	if (parts.length === 0) {
+		el.activityBar.classList.add("hidden");
+		el.activityBar.innerHTML = "";
+	} else {
+		el.activityBar.classList.remove("hidden");
+		el.activityBar.innerHTML = parts.join("");
+	}
+}
+
+async function refreshActiveWorkers() {
+	try {
+		const res = await fetch("/work?limit=10");
+		const data = await res.json();
+		state.activeWorkers = data.activeWorkers ?? [];
+		renderActivityBar();
+	} catch {
+		// ignore transient poll error
+	}
+}
+
 el.chatForm.addEventListener("submit", async (e) => {
 	e.preventDefault();
 	const text = el.chatInput.value.trim();
@@ -287,11 +332,19 @@ el.chatForm.addEventListener("submit", async (e) => {
 	state.pendingAttachments = [];
 	renderPendingFiles();
 
-	await fetch("/api/chat", {
-		method: "POST",
-		headers: { "content-type": "application/json" },
-		body: JSON.stringify({ text, attachmentIds }),
-	});
+	state.thinkingSince = Date.now();
+	renderActivityBar();
+	try {
+		await fetch("/api/chat", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ text, attachmentIds }),
+		});
+	} finally {
+		state.thinkingSince = null;
+		renderActivityBar();
+		void refreshActiveWorkers();
+	}
 });
 
 async function loadWork() {
@@ -373,6 +426,7 @@ function connectEvents() {
 		}
 	});
 	es.addEventListener("work.updated", () => {
+		void refreshActiveWorkers();
 		if (state.activeView === "work") void loadWork();
 	});
 }
@@ -384,5 +438,8 @@ function escapeHtml(s) {
 void loadHealth();
 void loadSidebar();
 void loadMessages();
+void refreshActiveWorkers();
 connectEvents();
 setInterval(() => void loadHealth(), 15_000);
+setInterval(() => renderActivityBar(), 1_000);
+setInterval(() => void refreshActiveWorkers(), 5_000);
