@@ -3,9 +3,13 @@ import type { StructuredLogger } from "./logger.ts";
 import type { SecretVault } from "./secrets.ts";
 import type { ModelConfig, ProviderName } from "./types.ts";
 
+export type LlmContentPart =
+	| { type: "text"; text: string }
+	| { type: "image_url"; image_url: { url: string } };
+
 export interface LlmMessage {
 	role: "system" | "user" | "assistant" | "tool";
-	content: string | null;
+	content: string | LlmContentPart[] | null;
 	tool_call_id?: string;
 	name?: string;
 	tool_calls?: LlmToolCall[];

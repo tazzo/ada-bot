@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import type { MailChannel } from "./channels/mail.ts";
 import type { ConfigStore } from "./config.ts";
 import type { Store } from "./db.ts";
-import type { LlmClient, LlmMessage, LlmToolDefinition } from "./llm.ts";
+import type { LlmClient, LlmContentPart, LlmMessage, LlmToolDefinition } from "./llm.ts";
 import type { StructuredLogger } from "./logger.ts";
 import type { SecretVault } from "./secrets.ts";
 import type { ExaClient } from "./tools/exa.ts";
@@ -222,6 +222,22 @@ export class WorkerRunner {
 			{
 				type: "function",
 				function: {
+					name: "inspect_image",
+					description:
+						"Visually inspect an image file (JPEG, PNG, WebP, GIF) inside /data using the multimodal vision model. Always use this instead of bash/python heuristics to see what an image shows.",
+					parameters: {
+						type: "object",
+						properties: {
+							path: { type: "string", description: "Path to the image file inside /data" },
+							question: { type: "string", description: "What to describe or verify in the image" },
+						},
+						required: ["path"],
+					},
+				},
+			},
+			{
+				type: "function",
+				function: {
 					name: "write_file",
 					description: "Write a file inside /data (for deliverables, scripts, or reports).",
 					parameters: {
@@ -399,6 +415,24 @@ export class WorkerRunner {
 						.join("\n")}`
 				: "";
 
+		const userText = `Task ID: ${workItem.id}\nTitle: ${workItem.title}\nScope: ${workItem.scope}\n\nInstructions:\n${workItem.description}${attachmentNote}`;
+		const imageParts: LlmContentPart[] = [];
+		for (const att of attachments) {
+			if (/^image\/(jpeg|jpg|png|webp|gif)$/i.test(att.mimeType) && existsSync(att.path)) {
+				try {
+					const buf = readFileSync(att.path);
+					if (buf.length <= 8 * 1024 * 1024) {
+						imageParts.push({
+							type: "image_url",
+							image_url: { url: `data:${att.mimeType};base64,${buf.toString("base64")}` },
+						});
+					}
+				} catch {
+					// Ignore unreadable attachment
+				}
+			}
+		}
+
 		const messages: LlmMessage[] = [
 			{
 				role: "system",
@@ -409,8 +443,9 @@ export class WorkerRunner {
 					"Rules:",
 					"1. Execute the task thoroughly using your tools. Never fabricate command outputs or file contents.",
 					"2. If you create a deliverable file for the user, save it (e.g. in /data/deliverables/ or task dir) and call register_deliverable so the user gets a download link.",
-					"3. Follow ALL operator rules from the Local Task Vault below.",
-					"4. When done, call finish_task with a concise, accurate summary of what you actually produced and verified.",
+					"3. If an image is attached, it is ALREADY visible to you directly in the user message (and you also have `inspect_image` for any image path on disk). Do NOT use bash/python to guess image contents.",
+					"4. Follow ALL operator rules from the Local Task Vault below.",
+					"5. When done, call finish_task with a concise, accurate summary of what you actually produced and verified.",
 					"",
 					"## Local Task Vault Rules & Context",
 					vaultContext,
@@ -418,7 +453,7 @@ export class WorkerRunner {
 			},
 			{
 				role: "user",
-				content: `Task ID: ${workItem.id}\nTitle: ${workItem.title}\nScope: ${workItem.scope}\n\nInstructions:\n${workItem.description}${attachmentNote}`,
+				content: imageParts.length > 0 ? [{ type: "text", text: userText }, ...imageParts] : userText,
 			},
 		];
 
@@ -502,6 +537,38 @@ export class WorkerRunner {
 						} else if (toolName === "read_file") {
 							toolOutput = readSafeFile(this.#dataDir, String(args.path ?? ""), taskDir);
 							traceLines.push(`- [read_file] ${String(args.path ?? "")}`);
+						} else if (toolName === "inspect_image") {
+							const fullPath = resolveSafeDataPath(this.#dataDir, String(args.path ?? ""), taskDir);
+							if (!existsSync(fullPath)) throw new Error(`Image not found: ${fullPath}`);
+							const buf = readFileSync(fullPath);
+							if (buf.length > 8 * 1024 * 1024) throw new Error("Image exceeds 8 MiB limit");
+							const ext = extname(fullPath).toLowerCase();
+							const mime =
+								ext === ".png"
+									? "image/png"
+									: ext === ".webp"
+										? "image/webp"
+										: ext === ".gif"
+											? "image/gif"
+											: "image/jpeg";
+							const question = String(args.question ?? "Describe accurately what this image shows.");
+							const visionRes = await this.#llm.chat({
+								messages: [
+									{
+										role: "user",
+										content: [
+											{ type: "text", text: question },
+											{ type: "image_url", image_url: { url: `data:${mime};base64,${buf.toString("base64")}` } },
+										],
+									},
+								],
+								traceId,
+								taskId: workItem.id,
+								workerId: state.workerId,
+								channel: workItem.channel,
+							});
+							traceLines.push(`- [inspect_image] ${fullPath} (${buf.length} bytes)`);
+							toolOutput = visionRes.content || "No visual description returned.";
 						} else if (toolName === "write_file") {
 							const written = writeSafeFile(this.#dataDir, String(args.path ?? ""), String(args.content ?? ""), taskDir);
 							toolOutput = JSON.stringify({ ok: true, ...written });
