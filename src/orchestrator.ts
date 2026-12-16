@@ -285,7 +285,7 @@ export class Orchestrator {
 			.filter((m) => m.id !== userMsg.id)
 			.map<LlmMessage>((m) => ({
 				role: m.role === "assistant" ? "assistant" : "user",
-				content: `[${m.channel}/${m.sender}] ${m.text}`,
+				content: m.role === "assistant" ? m.text : `[${m.channel}/${m.sender}] ${m.text}`,
 			}));
 
 		const attachmentPrompt =
@@ -329,6 +329,8 @@ export class Orchestrator {
 		let createdWorkId: string | null = null;
 		let activeWorkerId: string | null = null;
 		let routedToExistingWorker = false;
+		let calledAnyTool = false;
+		let guardRetries = 0;
 		let replyText = "";
 
 		try {
@@ -341,10 +343,35 @@ export class Orchestrator {
 				});
 
 				if (res.toolCalls.length === 0) {
-					replyText = res.content.trim();
+					const draft = res.content.trim();
+					// Anti-hallucination guard: if Ada claims she delegated/started a worker or performed an action
+					// without making ANY real tool call in this turn, force her to actually call the tool.
+					const claimsDelegation =
+						!calledAnyTool &&
+						guardRetries < 2 &&
+						/\b(worker|delegat|delega|avviat[oa]|fatto subito|manage_ui_space|spawn_or_route_worker|send_email|exa_search|scope\s+`)/i.test(
+							draft,
+						);
+					if (claimsDelegation) {
+						guardRetries += 1;
+						this.#logger.warn("orchestrator", "orchestrator.hallucinated_tool_guard", {
+							traceId,
+							channel: input.channel,
+							meta: { guardRetries, draftPreview: draft.slice(0, 160) },
+						});
+						messages.push({ role: "assistant", content: draft });
+						messages.push({
+							role: "user",
+							content:
+								"[SYSTEM GUARD] You wrote a reply claiming you delegated or executed an action, but you made ZERO tool calls. Do NOT pretend to spawn a worker or execute actions in text. Call `spawn_or_route_worker` (or the appropriate tool) right now.",
+						});
+						continue;
+					}
+					replyText = draft;
 					break;
 				}
 
+				calledAnyTool = true;
 				messages.push({
 					role: "assistant",
 					content: res.content || null,
