@@ -28,6 +28,14 @@ const STATIC_MIME: Record<string, string> = {
 	".json": "application/json; charset=utf-8",
 	".svg": "image/svg+xml",
 	".png": "image/png",
+	".jpg": "image/jpeg",
+	".jpeg": "image/jpeg",
+	".webp": "image/webp",
+	".gif": "image/gif",
+	".pdf": "application/pdf",
+	".csv": "text/csv; charset=utf-8",
+	".txt": "text/plain; charset=utf-8",
+	".md": "text/markdown; charset=utf-8",
 	".ico": "image/x-icon",
 };
 
@@ -65,7 +73,9 @@ export function createHttpServer(deps: HttpServerDeps): Server {
 	deps.ui.onChange(broadcast);
 
 	const uploadsDir = join(deps.dataDir, "uploads");
+	const uiAssetsDir = join(deps.dataDir, "ui", "assets");
 	mkdirSync(uploadsDir, { recursive: true });
+	mkdirSync(uiAssetsDir, { recursive: true });
 
 	return createServer(async (req, res) => {
 		const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
@@ -93,6 +103,12 @@ export function createHttpServer(deps: HttpServerDeps): Server {
 				});
 				res.end(readFileSync(full));
 				return;
+			}
+			if (method === "GET" && pathname.startsWith("/ui-assets/")) {
+				const rel = decodeURIComponent(pathname.slice("/ui-assets/".length)).replace(/^\/+/, "");
+				const full = resolve(uiAssetsDir, rel);
+				if (!full.startsWith(uiAssetsDir)) return sendJson(res, 403, { error: "Forbidden" });
+				return serveStatic(res, full);
 			}
 
 			// ---- SSE Live Stream ----

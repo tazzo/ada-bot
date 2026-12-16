@@ -439,7 +439,7 @@ export class WorkerRunner {
 				content: [
 					"You are a focused background worker for ada-bot.",
 					`Your task directory is: ${taskDir}`,
-					`Persistent data root is: ${this.#dataDir} (vault: ${this.#dataDir}/vault, deliverables: ${this.#dataDir}/deliverables, tools/venvs: ${this.#dataDir}/tools).`,
+					`Persistent data root is: ${this.#dataDir} (vault: ${this.#dataDir}/vault, deliverables: ${this.#dataDir}/deliverables, tools/venvs: ${this.#dataDir}/tools, hot UI assets served at /ui-assets/<path>: ${this.#dataDir}/ui/assets).`,
 					"Rules:",
 					"1. Execute the task thoroughly using your tools. Never fabricate command outputs or file contents.",
 					"2. If you create a deliverable file for the user, save it (e.g. in /data/deliverables/ or task dir) and call register_deliverable so the user gets a download link.",
