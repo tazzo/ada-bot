@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import type { MailChannel } from "./channels/mail.ts";
-import type { ConfigStore } from "./config.ts";
+import { modelContextWindow, type ConfigStore } from "./config.ts";
+import { estimateMessageTokens, evaluateContextBudget, formatContextBanner } from "./context-budget.ts";
 import type { Store } from "./db.ts";
 import type { LlmClient, LlmContentPart, LlmMessage, LlmToolDefinition } from "./llm.ts";
 import type { StructuredLogger } from "./logger.ts";
@@ -147,7 +148,10 @@ export class WorkerRunner {
 		return true;
 	}
 
-	spawn(workItem: WorkItemRecord, options: { attachments?: AttachmentRef[]; traceId?: string; reason?: string } = {}): string {
+	spawn(
+		workItem: WorkItemRecord,
+		options: { attachments?: AttachmentRef[]; contextHints?: string[]; traceId?: string; reason?: string } = {},
+	): string {
 		const workerId = `w-${randomUUID().slice(0, 8)}`;
 		const taskDir = join(this.#dataDir, "workspace", "tasks", workItem.id);
 		mkdirSync(taskDir, { recursive: true });
@@ -184,7 +188,7 @@ export class WorkerRunner {
 		});
 
 		// Launch asynchronously in background so orchestrator returns immediately
-		void this.#runLoop(state, workItem, taskDir, options.attachments ?? [], options.traceId);
+		void this.#runLoop(state, workItem, taskDir, options.attachments ?? [], options.contextHints ?? [], options.traceId);
 		return workerId;
 	}
 
@@ -322,6 +326,33 @@ export class WorkerRunner {
 			{
 				type: "function",
 				function: {
+					name: "compact_context",
+					description:
+						"Self-compact your working context whenever your context quota crosses 50% (or earlier if old bash logs/tool outputs are cluttering your context). Calling this DROPS all old tool calls and logs from your conversation and restarts you cleanly on the next turn with ONLY the original task plus the concise state you pass here. Optionally persist durable notes to /data/vault/ before resetting.",
+					parameters: {
+						type: "object",
+						properties: {
+							doneSoFar: { type: "string", description: "Concise summary of completed steps and verified results so far" },
+							keyFactsAndPaths: { type: "string", description: "Essential facts, file paths, URLs, or deliverables you still need" },
+							nextGoal: { type: "string", description: "Exact remaining steps to complete the task" },
+							persistToVault: {
+								type: "object",
+								description: "Optional durable note to save in /data/vault/ before compacting",
+								properties: {
+									relPath: { type: "string", description: "Relative path inside /data/vault/ (e.g. Tech/Projects/...)" },
+									content: { type: "string" },
+									append: { type: "boolean" },
+								},
+								required: ["relPath", "content"],
+							},
+						},
+						required: ["doneSoFar", "nextGoal"],
+					},
+				},
+			},
+			{
+				type: "function",
+				function: {
 					name: "finish_task",
 					description: "Call when the task (and any follow-up modifications) is completely finished.",
 					parameters: {
@@ -394,6 +425,7 @@ export class WorkerRunner {
 		workItem: WorkItemRecord,
 		taskDir: string,
 		attachments: AttachmentRef[],
+		contextHints: string[] = [],
 		traceId?: string,
 	): Promise<void> {
 		const started = performance.now();
@@ -414,8 +446,14 @@ export class WorkerRunner {
 						.map((a) => `- ${a.filename} (${a.mimeType}, ${a.sizeBytes} bytes) at path: ${a.path}`)
 						.join("\n")}`
 				: "";
+		const hintsNote =
+			contextHints.length > 0
+				? `\n\nContext pointers from Ada (read these files/paths first if relevant):\n${contextHints
+						.map((h) => `- ${h}`)
+						.join("\n")}`
+				: "";
 
-		const userText = `Task ID: ${workItem.id}\nTitle: ${workItem.title}\nScope: ${workItem.scope}\n\nInstructions:\n${workItem.description}${attachmentNote}`;
+		const userText = `Task ID: ${workItem.id}\nTitle: ${workItem.title}\nScope: ${workItem.scope}\n\nInstructions:\n${workItem.description}${hintsNote}${attachmentNote}`;
 		const imageParts: LlmContentPart[] = [];
 		for (const att of attachments) {
 			if (/^image\/(jpeg|jpg|png|webp|gif)$/i.test(att.mimeType) && existsSync(att.path)) {
@@ -433,32 +471,33 @@ export class WorkerRunner {
 			}
 		}
 
-		const messages: LlmMessage[] = [
-			{
-				role: "system",
-				content: [
-					"You are a focused background worker for ada-bot.",
-					`Your task directory is: ${taskDir}`,
-					`Persistent data root is: ${this.#dataDir} (vault: ${this.#dataDir}/vault, deliverables: ${this.#dataDir}/deliverables, tools/venvs: ${this.#dataDir}/tools, hot UI assets served at /ui-assets/<path>: ${this.#dataDir}/ui/assets).`,
-					"Rules:",
-					"1. Execute the task thoroughly using your tools. Never fabricate command outputs or file contents.",
-					"2. If you create a deliverable file for the user, save it (e.g. in /data/deliverables/ or task dir) and call register_deliverable so the user gets a download link.",
-					"3. If an image is attached, it is ALREADY visible to you directly in the user message (and you also have `inspect_image` for any image path on disk). Do NOT use bash/python to resize or inspect images unless explicitly asked; answer directly after at most ONE visual check and call `finish_task` immediately.",
-					"4. Follow ALL operator rules from the Local Task Vault below.",
-					"5. When done, call finish_task with a concise, accurate summary of what you actually produced and verified.",
-					"",
-					"## Local Task Vault Rules & Context",
-					vaultContext,
-				].join("\n"),
-			},
-			{
-				role: "user",
-				content: imageParts.length > 0 ? [{ type: "text", text: userText }, ...imageParts] : userText,
-			},
-		];
+		const baseSystemPrompt = [
+			"You are a focused background worker for ada-bot.",
+			`Your task directory is: ${taskDir}`,
+			`Persistent data root is: ${this.#dataDir} (vault: ${this.#dataDir}/vault, deliverables: ${this.#dataDir}/deliverables, tools/venvs: ${this.#dataDir}/tools, hot UI assets served at /ui-assets/<path>: ${this.#dataDir}/ui/assets).`,
+			"Rules:",
+			"1. Execute the task thoroughly using your tools. Never fabricate command outputs or file contents.",
+			"2. If you create a deliverable file for the user, save it (e.g. in /data/deliverables/ or task dir) and call register_deliverable so the user gets a download link.",
+			"3. If an image is attached, it is ALREADY visible to you directly in the user message (and you also have `inspect_image` for any image path on disk). Do NOT use bash/python to resize or inspect images unless explicitly asked; answer directly after at most ONE visual check and call `finish_task` immediately.",
+			"4. SELF-COMPACTION: Monitor the `[Context quota: ...]` banner at the bottom of your system prompt. Once you cross 50% of the model context window (or earlier if old bash logs/tool calls are noisy), call `compact_context` to discard old tool logs/outputs and restart cleanly with ONLY your progress summary, key paths/facts, and remaining goal (hard cut triggers automatically at ~78%).",
+			"5. Follow ALL operator rules from the Local Task Vault below.",
+			"6. When done, call finish_task with a concise, accurate summary of what you actually produced and verified.",
+			"",
+			"## Local Task Vault Rules & Context",
+			vaultContext,
+		].join("\n");
 
-		const maxTurns = 24;
+		const systemMsg: LlmMessage = { role: "system", content: baseSystemPrompt };
+		const initialUserMsg: LlmMessage = {
+			role: "user",
+			content: imageParts.length > 0 ? [{ type: "text", text: userText }, ...imageParts] : userText,
+		};
+		const messages: LlmMessage[] = [systemMsg, initialUserMsg];
+
+		const maxTurns = 48;
 		let finishedSummary: string | null = null;
+		let lastPromptTokens = 0;
+		let compactionCount = 0;
 
 		try {
 			for (let turn = 1; turn <= maxTurns; turn++) {
@@ -475,6 +514,70 @@ export class WorkerRunner {
 					});
 				}
 
+				const cfg = this.#config.get();
+				const modelMax = modelContextWindow(cfg.model.provider, cfg.model.modelId);
+				const softLimit = Math.round(modelMax * cfg.context.workerSoftRatio);
+				const hardLimit = Math.round(modelMax * cfg.context.workerHardRatio);
+				let currentTokens = Math.max(lastPromptTokens, estimateMessageTokens(messages));
+				let budget = evaluateContextBudget({
+					usedTokens: currentTokens,
+					softLimit,
+					hardLimit,
+					modelContextWindow: modelMax,
+				});
+
+				// Hard safety-net cut (75-80%) if worker didn't self-compact in time
+				if (turn > 2 && messages.length > 4 && budget.level === "hard") {
+					const beforeTokens = currentTokens;
+					let autoHandoff = `Emergency context compaction after turn ${turn - 1}.\nRecent trace:\n${traceLines.slice(-18).join("\n")}`;
+					try {
+						const sumRes = await this.#llm.chat({
+							messages: [
+								{
+									role: "system",
+									content:
+										"Compress this worker's state into a compact handoff: (1) Done so far, (2) Essential facts/file paths/deliverables, (3) Remaining steps. Drop all raw logs and verbose tool outputs.",
+								},
+								{
+									role: "user",
+									content: `Task: ${workItem.title}\nOriginal instructions: ${workItem.description}\nTrace:\n${traceLines.slice(-40).join("\n")}`,
+								},
+							],
+							traceId,
+							taskId: workItem.id,
+							workerId: state.workerId,
+							channel: workItem.channel,
+							timeoutMs: 30_000,
+						});
+						if (sumRes.content.trim()) autoHandoff = sumRes.content.trim();
+					} catch {
+						// Keep trace-based fallback handoff
+					}
+					compactionCount += 1;
+					messages.length = 0;
+					messages.push(systemMsg, initialUserMsg, {
+						role: "user",
+						content: `[AUTO-COMPACTED WORKER CONTEXT #${compactionCount} — old tool calls/logs dropped at hard cap]\n\n${autoHandoff}`,
+					});
+					lastPromptTokens = estimateMessageTokens(messages);
+					currentTokens = lastPromptTokens;
+					budget = evaluateContextBudget({
+						usedTokens: currentTokens,
+						softLimit,
+						hardLimit,
+						modelContextWindow: modelMax,
+					});
+					traceLines.push(`- [compact_context hard-cap] ${beforeTokens} -> ${currentTokens} tokens`);
+					this.#logger.warn("worker", "worker.context_compacted", {
+						traceId,
+						taskId: workItem.id,
+						workerId: state.workerId,
+						meta: { reason: "hard-cap", beforeTokens, afterTokens: currentTokens, compactionCount },
+					});
+				}
+
+				systemMsg.content = `${baseSystemPrompt}\n\n## Live Context Quota\n${formatContextBanner("worker", budget)}`;
+
 				const res = await this.#llm.chat({
 					messages,
 					tools: this.#buildTools(),
@@ -483,6 +586,9 @@ export class WorkerRunner {
 					workerId: state.workerId,
 					channel: workItem.channel,
 				});
+				if (typeof res.usage?.prompt_tokens === "number" && res.usage.prompt_tokens > 0) {
+					lastPromptTokens = res.usage.prompt_tokens;
+				}
 
 				if (state.aborted) return;
 				this.#store.heartbeatWorker(state.workerId);
@@ -503,6 +609,8 @@ export class WorkerRunner {
 					content: res.content || null,
 					tool_calls: res.toolCalls,
 				});
+
+				let pendingSelfCompaction: { handoff: string; beforeTokens: number } | null = null;
 
 				for (const call of res.toolCalls) {
 					if (state.aborted) return;
@@ -647,6 +755,28 @@ export class WorkerRunner {
 							const urls = Array.isArray(args.urls) ? args.urls.map(String) : [];
 							toolOutput = await this.#exa.contents(urls, traceId);
 							traceLines.push(`- [exa_contents] ${urls.length} urls`);
+						} else if (toolName === "compact_context") {
+							const doneSoFar = String(args.doneSoFar ?? "").trim();
+							const keyFacts = String(args.keyFactsAndPaths ?? "").trim();
+							const nextGoal = String(args.nextGoal ?? "").trim();
+							let vaultResult: unknown = null;
+							if (args.persistToVault && typeof args.persistToVault === "object") {
+								const pv = args.persistToVault as { relPath?: unknown; content?: unknown; append?: unknown };
+								if (typeof pv.relPath === "string" && typeof pv.content === "string") {
+									vaultResult = this.#vault.writeDoc(pv.relPath, pv.content, Boolean(pv.append));
+									traceLines.push(`- [compact_context -> vault] ${pv.relPath}`);
+								}
+							}
+							const handoff = [
+								"## Done So Far",
+								doneSoFar || "(none specified)",
+								...(keyFacts ? ["", "## Key Facts, Paths & Deliverables", keyFacts] : []),
+								"",
+								"## Next Goal",
+								nextGoal || "Continue and complete the task.",
+							].join("\n");
+							pendingSelfCompaction = { handoff, beforeTokens: currentTokens };
+							toolOutput = JSON.stringify({ ok: true, compacted: true, persistedToVault: Boolean(vaultResult) });
 						} else if (toolName === "finish_task") {
 							if (state.pendingAmendments.length > 0) {
 								toolOutput = "New follow-up modification arrived; please incorporate it before calling finish_task.";
@@ -666,6 +796,31 @@ export class WorkerRunner {
 						tool_call_id: call.id,
 						name: toolName,
 						content: this.#secrets.redact(toolOutput),
+					});
+				}
+
+				if (pendingSelfCompaction !== null && finishedSummary === null) {
+					compactionCount += 1;
+					messages.length = 0;
+					messages.push(systemMsg, initialUserMsg, {
+						role: "user",
+						content: `[SELF-COMPACTED WORKER CONTEXT #${compactionCount} — old tool calls/logs dropped]\n\n${pendingSelfCompaction.handoff}`,
+					});
+					const afterTokens = estimateMessageTokens(messages);
+					lastPromptTokens = afterTokens;
+					traceLines.push(
+						`- [compact_context self] ${pendingSelfCompaction.beforeTokens} -> ${afterTokens} tokens`,
+					);
+					this.#logger.info("worker", "worker.context_compacted", {
+						traceId,
+						taskId: workItem.id,
+						workerId: state.workerId,
+						meta: {
+							reason: "self",
+							beforeTokens: pendingSelfCompaction.beforeTokens,
+							afterTokens,
+							compactionCount,
+						},
 					});
 				}
 

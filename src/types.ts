@@ -12,6 +12,21 @@ export interface ModelConfig {
 	maxTokens?: number;
 }
 
+export interface ContextBudgetConfig {
+	orchestratorSoftTokens: number;
+	orchestratorHardTokens: number;
+	workerSoftRatio: number;
+	workerHardRatio: number;
+}
+
+export interface OrchestratorContextState {
+	summary: string;
+	compactedUpToId: number;
+	compactionsCount: number;
+	lastPromptTokens: number;
+	updatedAt: string;
+}
+
 export interface AppConfig {
 	model: ModelConfig;
 	fallbackModel?: ModelConfig | null;
@@ -19,6 +34,7 @@ export interface AppConfig {
 	bellIntervalMs: number;
 	workerStallMs: number;
 	mailPollMs: number;
+	context: ContextBudgetConfig;
 }
 
 export interface AttachmentRef {

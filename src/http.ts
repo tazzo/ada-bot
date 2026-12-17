@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { DeliveryBell } from "./bell.ts";
 import { parseDurationMs } from "./bell.ts";
 import type { MailChannel } from "./channels/mail.ts";
-import { KNOWN_MODELS, type ConfigStore } from "./config.ts";
+import { KNOWN_MODELS, modelContextWindow, type ConfigStore } from "./config.ts";
 import type { Store } from "./db.ts";
 import type { StructuredLogger } from "./logger.ts";
 import type { Orchestrator } from "./orchestrator.ts";
@@ -127,6 +127,8 @@ export function createHttpServer(deps: HttpServerDeps): Server {
 			// ---- Health ----
 			if (method === "GET" && pathname === "/health") {
 				const cfg = deps.config.get();
+				const orchCtx = deps.store.getOrchestratorContext();
+				const modelMax = modelContextWindow(cfg.model.provider, cfg.model.modelId);
 				return sendJson(res, 200, {
 					status: "ok",
 					pid: process.pid,
@@ -134,6 +136,22 @@ export function createHttpServer(deps: HttpServerDeps): Server {
 					startedAt: deps.startedAt,
 					uptimeSeconds: Math.floor((Date.now() - deps.startedAtMs) / 1000),
 					model: cfg.model,
+					context: {
+						modelContextWindow: modelMax,
+						orchestrator: {
+							lastPromptTokens: orchCtx.lastPromptTokens,
+							softTokens: cfg.context.orchestratorSoftTokens,
+							hardTokens: cfg.context.orchestratorHardTokens,
+							compactedUpToId: orchCtx.compactedUpToId,
+							compactionsCount: orchCtx.compactionsCount,
+						},
+						worker: {
+							softTokens: Math.round(modelMax * cfg.context.workerSoftRatio),
+							hardTokens: Math.round(modelMax * cfg.context.workerHardRatio),
+							softRatio: cfg.context.workerSoftRatio,
+							hardRatio: cfg.context.workerHardRatio,
+						},
+					},
 					secrets: deps.secrets.inventory(),
 					integrations: {
 						opencode: deps.secrets.has("opencode_api_key"),

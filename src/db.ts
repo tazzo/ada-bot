@@ -6,6 +6,7 @@ import type {
 	Channel,
 	ChatMessageRecord,
 	DeliverableRef,
+	OrchestratorContextState,
 	TimerKind,
 	TimerRecord,
 	WorkItemRecord,
@@ -99,6 +100,15 @@ export class Store {
 				processed_at TEXT NOT NULL
 			);
 
+			CREATE TABLE IF NOT EXISTS orchestrator_context (
+				id INTEGER PRIMARY KEY CHECK (id = 1),
+				summary TEXT NOT NULL DEFAULT '',
+				compacted_up_to_id INTEGER NOT NULL DEFAULT 0,
+				compactions_count INTEGER NOT NULL DEFAULT 0,
+				last_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+				updated_at TEXT NOT NULL
+			);
+
 			CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
 			CREATE INDEX IF NOT EXISTS idx_work_status ON work_items(status);
 			CREATE INDEX IF NOT EXISTS idx_timers_next_run ON timers(enabled, next_run_at);
@@ -163,6 +173,71 @@ export class Store {
 					.prepare("SELECT * FROM messages ORDER BY id DESC LIMIT ?")
 					.all(limit) as Record<string, unknown>[]);
 		return rows.reverse().map((r) => this.#mapMessage(r));
+	}
+
+	listMessagesAfter(afterId: number, limit = 200): ChatMessageRecord[] {
+		const capped = Math.min(Math.max(Number(limit), 1), 500);
+		const rows = this.#db
+			.prepare("SELECT * FROM messages WHERE id > ? ORDER BY id ASC LIMIT ?")
+			.all(afterId, capped) as Record<string, unknown>[];
+		return rows.map((r) => this.#mapMessage(r));
+	}
+
+	// ---- Orchestrator Context Compaction ----
+	getOrchestratorContext(): OrchestratorContextState {
+		const row = this.#db
+			.prepare("SELECT * FROM orchestrator_context WHERE id = 1")
+			.get() as Record<string, unknown> | undefined;
+		if (!row) {
+			return {
+				summary: "",
+				compactedUpToId: 0,
+				compactionsCount: 0,
+				lastPromptTokens: 0,
+				updatedAt: new Date(0).toISOString(),
+			};
+		}
+		return {
+			summary: String(row.summary ?? ""),
+			compactedUpToId: Number(row.compacted_up_to_id ?? 0),
+			compactionsCount: Number(row.compactions_count ?? 0),
+			lastPromptTokens: Number(row.last_prompt_tokens ?? 0),
+			updatedAt: String(row.updated_at),
+		};
+	}
+
+	saveOrchestratorContext(input: { summary: string; compactedUpToId: number; lastPromptTokens?: number }): OrchestratorContextState {
+		const prev = this.getOrchestratorContext();
+		const now = new Date().toISOString();
+		const nextCount = prev.compactionsCount + 1;
+		const tokens = input.lastPromptTokens ?? 0;
+		this.#db
+			.prepare(`
+				INSERT INTO orchestrator_context (id, summary, compacted_up_to_id, compactions_count, last_prompt_tokens, updated_at)
+				VALUES (1, ?, ?, ?, ?, ?)
+				ON CONFLICT(id) DO UPDATE SET
+					summary = excluded.summary,
+					compacted_up_to_id = excluded.compacted_up_to_id,
+					compactions_count = excluded.compactions_count,
+					last_prompt_tokens = excluded.last_prompt_tokens,
+					updated_at = excluded.updated_at
+			`)
+			.run(input.summary, input.compactedUpToId, nextCount, tokens, now);
+		return this.getOrchestratorContext();
+	}
+
+	updateOrchestratorPromptTokens(tokens: number): void {
+		const prev = this.getOrchestratorContext();
+		const now = new Date().toISOString();
+		this.#db
+			.prepare(`
+				INSERT INTO orchestrator_context (id, summary, compacted_up_to_id, compactions_count, last_prompt_tokens, updated_at)
+				VALUES (1, ?, ?, ?, ?, ?)
+				ON CONFLICT(id) DO UPDATE SET
+					last_prompt_tokens = excluded.last_prompt_tokens,
+					updated_at = excluded.updated_at
+			`)
+			.run(prev.summary, prev.compactedUpToId, prev.compactionsCount, Math.max(0, Math.round(tokens)), now);
 	}
 
 	#mapMessage(r: Record<string, unknown>): ChatMessageRecord {
