@@ -147,7 +147,9 @@ server.listen(HTTP_PORT, BIND_HOST, () => {
 			text: `Subject: ${m.subject}\n\n${m.text}`,
 			replyTo: m.from,
 		});
-		return reply.assistantMessage.text;
+		// If a worker was spawned, skip sending an interim "worker started" email ACK;
+		// handleWorkerCompletion will send one clean final email when the worker finishes.
+		return reply.workItemId ? undefined : reply.assistantMessage.text;
 	});
 });
 

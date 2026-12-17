@@ -135,7 +135,7 @@ export class MailChannel {
 				}
 
 				this.#store.markMailSeen(msg.message_id, msg.thread_id);
-				const text = (msg.extracted_text ?? msg.text ?? "").trim();
+				const text = (msg.extracted_text || msg.text || "").trim();
 				const subject = (msg.subject ?? "(no subject)").trim();
 				this.#logger.info("mail", "mail.inbound", {
 					channel: "mail",

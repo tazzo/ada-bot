@@ -366,7 +366,7 @@ export function createHttpServer(deps: HttpServerDeps): Server {
 						text: `Subject: ${m.subject}\n\n${m.text}`,
 						replyTo: m.from,
 					});
-					return reply.assistantMessage.text;
+					return reply.workItemId ? undefined : reply.assistantMessage.text;
 				});
 				return sendJson(res, 200, { ok: true, ...result });
 			}

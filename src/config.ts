@@ -29,7 +29,7 @@ export const DEFAULT_CONFIG: AppConfig = {
 	maxConcurrentWorkers: Math.max(1, Number(process.env.ADA_MAX_WORKERS ?? 4)),
 	bellIntervalMs: Math.max(2_000, Number(process.env.ADA_BELL_INTERVAL_MS ?? 10_000)),
 	workerStallMs: Math.max(15_000, Number(process.env.ADA_WORKER_STALL_MS ?? 120_000)),
-	mailPollMs: Math.max(5_000, Number(process.env.ADA_MAIL_POLL_MS ?? 30_000)),
+	mailPollMs: Math.max(5_000, Number(process.env.ADA_MAIL_POLL_MS ?? 15_000)),
 };
 
 export class ConfigStore {
