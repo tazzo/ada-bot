@@ -10,13 +10,3 @@ This map covers the project's parts, files, connections, and flows. It can be in
 - Skip it for local edits in known files or unrelated work.
 - Change `groma/` only with the `groma` CLI (see `groma agent-instructions`).
 <!-- groma:end -->
-
-<!-- BACKLOG.MD GUIDELINES START -->
-<!-- backlog.md-instructions-version: 2.0.0 -->
-<h2>Backlog.md</h2>
-<p>This project uses Backlog.md for tasks (plans, acceptance criteria, Q&amp;A), drafts, milestones, docs and project decisions.</p>
-<ul>
-<li><code>backlog agent-instructions</code> — Start here for Backlog work.</li>
-<li><code>backlog &lt;command&gt; --help</code> — Commands and options (record changes via CLI only).</li>
-</ul>
-<!-- BACKLOG.MD GUIDELINES END -->
